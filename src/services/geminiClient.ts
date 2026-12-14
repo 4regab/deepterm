@@ -64,7 +64,7 @@ export interface GeminiRequestOptions {
   model: string;
   contents: Array<{
     role: string;
-    parts: Array<{ text?: string; fileData?: { fileUri: string; mimeType: string } }>;
+    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
   }>;
   config: {
     systemInstruction?: string;
@@ -74,12 +74,6 @@ export interface GeminiRequestOptions {
     responseSchema?: Schema;
   };
   preferredKeyIndex?: number;
-  signal?: AbortSignal;
-}
-
-export interface GeminiFileUploadOptions {
-  file: Blob;
-  config: { mimeType: string; displayName: string };
   signal?: AbortSignal;
 }
 
@@ -94,8 +88,7 @@ export async function generateContentWithRotation(
   const { preferredKeyIndex, signal, ...generateOptions } = options;
   const keyOrder = rotationOrder(API_KEYS.length, preferredKeyIndex ?? 0);
 
-  // First pass: try all keys, starting at the preferred index so file
-  // uploads and generation share the same Gemini API key.
+  // First pass: try all keys, starting at the preferred index.
   for (const i of keyOrder) {
     try {
       throwIfAborted(signal);
@@ -139,49 +132,6 @@ export async function generateContentWithRotation(
 
   // All retries failed
   throw new Error("All API keys exhausted after retry. Please try again later.");
-}
-
-export async function createGeminiClientForFileUpload(): Promise<{
-  ai: GoogleGenAI;
-  keyIndex: number;
-}> {
-  // For file uploads, we need to return the client instance
-  // Start with first key, caller should handle rotation if needed
-  if (API_KEYS.length === 0) {
-    throw new Error("No Gemini API keys configured");
-  }
-  return { ai: new GoogleGenAI({ apiKey: API_KEYS[0] }), keyIndex: 0 };
-}
-
-export async function uploadFileWithRotation(
-  options: GeminiFileUploadOptions
-): Promise<{ uploadedFile: Awaited<ReturnType<GoogleGenAI["files"]["upload"]>>; ai: GoogleGenAI; keyIndex: number }> {
-  if (API_KEYS.length === 0) {
-    throw new Error("No Gemini API keys configured");
-  }
-
-  let lastError: Error | null = null;
-  const { signal, ...uploadOptions } = options;
-
-  for (let i = 0; i < API_KEYS.length; i++) {
-    try {
-      throwIfAborted(signal);
-      console.log(`[GeminiClient] File upload attempt with key ${i + 1}/${API_KEYS.length}`);
-      const ai = new GoogleGenAI({ apiKey: API_KEYS[i] });
-      const uploadedFile = await raceAbort(ai.files.upload(uploadOptions), signal);
-      console.log(`[GeminiClient] File upload success with key ${i + 1}`);
-      return { uploadedFile, ai, keyIndex: i };
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      console.log(`[GeminiClient] File upload key ${i + 1} failed: ${lastError.message}`);
-
-      if (!isRotatableKeyError(error)) {
-        throw lastError;
-      }
-    }
-  }
-
-  throw lastError || new Error("All API keys exhausted for file upload");
 }
 
 export function getApiKeyCount(): number {

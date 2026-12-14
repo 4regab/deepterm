@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { FileState } from "@google/genai";
 import { checkAndIncrementAIUsage, refundAIGeneration } from "@/services/rateLimit";
-import { generateContentWithRotation, uploadFileWithRotation, getApiKeyCount, Type } from "@/services/geminiClient";
+import { generateContentWithRotation, getApiKeyCount, Type } from "@/services/geminiClient";
 import { verifyTurnstileToken } from "@/services/turnstile";
 import {
   MAX_CARDS_FILE_SIZE,
@@ -131,9 +130,7 @@ export async function POST(request: NextRequest) {
     throwIfAborted(signal);
 
     let effectiveText = textContent;
-    let fileUri: string | null = null;
-    let mimeType: string | null = null;
-    let uploadKeyIndex = 0;
+    let inlineFile: { mimeType: string; data: string } | null = null;
 
     if (file && isDocxMime(resolvedMimeType!)) {
       const arrayBuffer = await file.arrayBuffer();
@@ -146,34 +143,13 @@ export async function POST(request: NextRequest) {
       effectiveText = extracted.slice(0, MAX_TEXT_LENGTH);
     } else if (file && isGeminiUploadMime(resolvedMimeType!)) {
       const validMimeType = resolvedMimeType!;
-      mimeType = validMimeType;
-
       const arrayBuffer = await file.arrayBuffer();
-      const blob = new Blob([arrayBuffer], { type: validMimeType });
-
-      const { uploadedFile, ai, keyIndex } = await uploadFileWithRotation({
-        file: blob,
-        config: { mimeType: validMimeType, displayName: file.name },
-        signal,
-      });
-      uploadKeyIndex = keyIndex;
-
-      let geminiFile = await ai.files.get({ name: uploadedFile.name! });
-      while (geminiFile.state === FileState.PROCESSING) {
-        throwIfAborted(signal);
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        geminiFile = await ai.files.get({ name: uploadedFile.name! });
-      }
-
-      if (geminiFile.state === FileState.FAILED) {
-        await refundAIGeneration(supabase);
-        return NextResponse.json({ error: "File processing failed" }, { status: 500 });
-      }
-
-      fileUri = geminiFile.uri!;
+      throwIfAborted(signal);
+      inlineFile = { mimeType: validMimeType, data: Buffer.from(arrayBuffer).toString("base64") };
+      console.info(`[GenerateCards] inline file mime=${validMimeType} bytes=${arrayBuffer.byteLength}`);
     }
 
-    if (!fileUri && !effectiveText) {
+    if (!inlineFile && !effectiveText) {
       await refundAIGeneration(supabase);
       return NextResponse.json({ error: "No file or text content provided" }, { status: 400 });
     }
@@ -199,13 +175,13 @@ MANDATORY:
 - Every section header with content below it = 1 card minimum
 - Do NOT summarize or skip - be EXHAUSTIVE`;
 
-    const contents: Array<{ role: string; parts: Array<{ text?: string; fileData?: { fileUri: string; mimeType: string } }> }> = [];
+    const contents: Array<{ role: string; parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> }> = [];
 
-    if (fileUri && mimeType) {
+    if (inlineFile) {
       contents.push({
         role: "user",
         parts: [
-          { fileData: { fileUri, mimeType } },
+          { inlineData: inlineFile },
           { text: "Extract EVERY SINGLE term and definition from this document. Be EXHAUSTIVE - I want ALL content extracted, not just the main concepts. Include ALL headers with their explanations, ALL bullet point lists, ALL algorithms, ALL examples. Do not skip anything." },
         ],
       });
@@ -216,10 +192,10 @@ MANDATORY:
       });
     }
 
+    const modelStartedAt = Date.now();
     const { text: responseText } = await generateContentWithRotation({
       model: "gemini-2.5-flash-lite",
       contents,
-      preferredKeyIndex: uploadKeyIndex,
       signal,
       config: {
         systemInstruction: systemPrompt,
@@ -229,6 +205,7 @@ MANDATORY:
         responseSchema: flashcardResponseSchema,
       },
     });
+    console.info(`[GenerateCards] model call ms=${Date.now() - modelStartedAt}`);
 
     if (!responseText.trim()) {
       await refundAIGeneration(supabase);

@@ -31,7 +31,6 @@ const actualGeminiClient = await import('@/services/geminiClient')
 mock.module('@/services/geminiClient', () => ({
   ...actualGeminiClient,
   generateContentWithRotation,
-  uploadFileWithRotation: mock(() => Promise.reject(new Error('unused'))),
   getApiKeyCount: () => 1,
 }))
 
