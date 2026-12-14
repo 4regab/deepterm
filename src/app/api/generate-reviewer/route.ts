@@ -18,7 +18,7 @@ import {
   isAbortError,
   throwIfAborted,
 } from "@/utils/abort";
-import { forbiddenUnlessSameOrigin } from "@/lib/auth/assertSameOrigin";
+import { authenticateRequest, hasBearerScheme } from "@/lib/auth/requestAuth";
 
 export const maxDuration = 90;
 
@@ -89,8 +89,9 @@ const reviewerResponseSchema = {
 };
 
 export async function POST(request: NextRequest) {
-  const csrf = forbiddenUnlessSameOrigin(request);
-  if (csrf) return csrf;
+  const auth = await authenticateRequest(request);
+  if (auth instanceof NextResponse) return auth;
+  const { supabase, user } = auth;
 
   if (getApiKeyCount() === 0) {
     return NextResponse.json({ error: "No Gemini API keys configured" }, { status: 500 });
@@ -103,9 +104,14 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid form data" }, { status: 400 });
   }
 
-  const captcha = await verifyTurnstileToken(formData.get("cf-turnstile-response"), request);
-  if (!captcha.ok) {
-    return NextResponse.json({ error: captcha.error }, { status: captcha.status });
+  // Browser (cookie) requests must pass Turnstile. A Bearer request (native app)
+  // comes from a signed-in Supabase user, is rate-limited per user below, and
+  // cannot be sent cross-site by a browser, so it skips the captcha.
+  if (!hasBearerScheme(request)) {
+    const captcha = await verifyTurnstileToken(formData.get("cf-turnstile-response"), request);
+    if (!captcha.ok) {
+      return NextResponse.json({ error: captcha.error }, { status: captcha.status });
+    }
   }
 
   let billed = false;
@@ -138,11 +144,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unsupported file type. Upload a PDF, DOCX, PNG, JPEG, or WebP file." }, { status: 400 });
     }
 
-    const rateLimit = await checkAndIncrementAIUsage();
-
-    if (!rateLimit.authenticated) {
-      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-    }
+    const rateLimit = await checkAndIncrementAIUsage(supabase, user);
 
     if (rateLimit.unavailable) {
       return NextResponse.json({ error: "Rate limit service unavailable. Please try again." }, { status: 503 });
@@ -172,7 +174,7 @@ export async function POST(request: NextRequest) {
       throwIfAborted(signal);
       const extracted = await extractDocxText(arrayBuffer);
       if (!extracted) {
-        await refundAIGeneration();
+        await refundAIGeneration(supabase);
         return NextResponse.json({ error: "Could not read that DOCX file." }, { status: 400 });
       }
       effectiveText = extracted.slice(0, MAX_TEXT_LENGTH);
@@ -198,7 +200,7 @@ export async function POST(request: NextRequest) {
       }
 
       if (geminiFile.state === FileState.FAILED) {
-        await refundAIGeneration();
+        await refundAIGeneration(supabase);
         return NextResponse.json({ error: "File processing failed" }, { status: 500 });
       }
 
@@ -206,7 +208,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (!fileUri && !effectiveText) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "No file or text content provided" }, { status: 400 });
     }
 
@@ -279,7 +281,7 @@ COLOR OPTIONS for categories: #E0F2FE, #DCFCE7, #FEF3C7, #FCE7F3, #E0E7FF, #F3E8
     });
 
     if (!responseText.trim()) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "AI returned empty response. Please try again." }, { status: 500 });
     }
 
@@ -288,13 +290,13 @@ COLOR OPTIONS for categories: #E0F2FE, #DCFCE7, #FEF3C7, #FCE7F3, #E0E7FF, #F3E8
       parsedJson = JSON.parse(responseText);
     } catch {
       console.error("[GenerateReviewer] Failed to parse structured response:", responseText.substring(0, 500));
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "Failed to parse AI response. Please try again." }, { status: 500 });
     }
 
     const parsed = GeminiReviewerResponseSchema.safeParse(parsedJson);
     if (!parsed.success) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "AI returned invalid reviewer data. Please try again." }, { status: 500 });
     }
 
@@ -309,7 +311,7 @@ COLOR OPTIONS for categories: #E0F2FE, #DCFCE7, #FEF3C7, #FCE7F3, #E0E7FF, #F3E8
     });
   } catch (error) {
     if (billed) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
     }
     if (isAbortError(error)) {
       return NextResponse.json({ error: "Generation timed out or was cancelled." }, { status: 499 });
