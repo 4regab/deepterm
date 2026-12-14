@@ -1,6 +1,7 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 import { isTrustedOrigin } from '@/lib/auth/trustedOrigins'
+import { hasBearerScheme } from '@/lib/auth/requestAuth'
 
 // Only allow 'unsafe-eval' in development (needed for Next.js HMR/React DevTools)
 const IS_DEV = process.env.NODE_ENV === 'development'
@@ -34,6 +35,14 @@ const PROTECTED_ROUTES = [
   '/api/generate-cards',
   '/api/generate-reviewer',
   '/api/share',
+  '/api/ai-usage',
+]
+
+// API routes that also accept `Authorization: Bearer <token>` (native apps).
+// The route handler verifies the token itself, so the cookie gate steps aside.
+const BEARER_API_ROUTES = [
+  '/api/generate-cards',
+  '/api/generate-reviewer',
   '/api/ai-usage',
 ]
 
@@ -183,7 +192,10 @@ export async function proxy(request: NextRequest) {
   )
 
   // Redirect unauthenticated users from protected routes
-  if (isProtectedRoute && !user) {
+  const isBearerApiRequest =
+    BEARER_API_ROUTES.includes(pathname) && hasBearerScheme(request)
+
+  if (isProtectedRoute && !user && !isBearerApiRequest) {
     // For API routes, return 401
     if (pathname.startsWith('/api/')) {
       return NextResponse.json(

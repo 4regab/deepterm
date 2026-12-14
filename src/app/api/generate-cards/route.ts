@@ -19,7 +19,7 @@ import {
   throwIfAborted,
 } from "@/utils/abort";
 import { z } from "zod";
-import { forbiddenUnlessSameOrigin } from "@/lib/auth/assertSameOrigin";
+import { authenticateRequest } from "@/lib/auth/requestAuth";
 
 export const maxDuration = 90;
 
@@ -50,8 +50,9 @@ const flashcardResponseSchema = {
 };
 
 export async function POST(request: NextRequest) {
-  const csrf = forbiddenUnlessSameOrigin(request);
-  if (csrf) return csrf;
+  const auth = await authenticateRequest(request);
+  if (auth instanceof NextResponse) return auth;
+  const { supabase, user } = auth;
 
   if (getApiKeyCount() === 0) {
     return NextResponse.json({ error: "No Gemini API keys configured" }, { status: 500 });
@@ -102,11 +103,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unsupported file type. Upload a PDF, DOCX, PNG, JPEG, or WebP file." }, { status: 400 });
     }
 
-    const rateLimit = await checkAndIncrementAIUsage();
-
-    if (!rateLimit.authenticated) {
-      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-    }
+    const rateLimit = await checkAndIncrementAIUsage(supabase, user);
 
     if (rateLimit.unavailable) {
       return NextResponse.json({
@@ -138,7 +135,7 @@ export async function POST(request: NextRequest) {
       throwIfAborted(signal);
       const extracted = await extractDocxText(arrayBuffer);
       if (!extracted) {
-        await refundAIGeneration();
+        await refundAIGeneration(supabase);
         return NextResponse.json({ error: "Could not read that DOCX file." }, { status: 400 });
       }
       effectiveText = extracted.slice(0, MAX_TEXT_LENGTH);
@@ -164,7 +161,7 @@ export async function POST(request: NextRequest) {
       }
 
       if (geminiFile.state === FileState.FAILED) {
-        await refundAIGeneration();
+        await refundAIGeneration(supabase);
         return NextResponse.json({ error: "File processing failed" }, { status: 500 });
       }
 
@@ -172,7 +169,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (!fileUri && !effectiveText) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "No file or text content provided" }, { status: 400 });
     }
 
@@ -229,7 +226,7 @@ MANDATORY:
     });
 
     if (!responseText.trim()) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "AI returned empty response. Please try again." }, { status: 500 });
     }
 
@@ -238,13 +235,13 @@ MANDATORY:
       parsedJson = JSON.parse(responseText);
     } catch {
       console.error("[GenerateCards] Failed to parse structured response:", responseText.substring(0, 500));
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "Failed to parse AI response" }, { status: 500 });
     }
 
     const parsedCards = GeminiCardsResponseSchema.safeParse(parsedJson);
     if (!parsedCards.success) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
       return NextResponse.json({ error: "AI returned invalid flashcard data. Please try again." }, { status: 500 });
     }
 
@@ -259,7 +256,7 @@ MANDATORY:
     });
   } catch (error) {
     if (billed) {
-      await refundAIGeneration();
+      await refundAIGeneration(supabase);
     }
     if (isAbortError(error)) {
       return NextResponse.json({ error: "Generation timed out or was cancelled." }, { status: 499 });

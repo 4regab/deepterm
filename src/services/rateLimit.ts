@@ -1,4 +1,4 @@
-import { createServerSupabaseClient } from '@/config/supabase/server'
+import type { SupabaseClient, User } from '@supabase/supabase-js'
 
 const DAILY_AI_LIMIT = 10
 
@@ -7,7 +7,6 @@ interface RateLimitResult {
   remaining: number
   resetAt: Date
   userId?: string
-  authenticated: boolean
   unavailable?: boolean
 }
 
@@ -20,15 +19,7 @@ interface RateLimitResult {
  * 002_owasp_remediation.sql, F-002), so all counter mutations must go
  * through the SECURITY DEFINER RPC `check_and_increment_ai_usage`.
  */
-export async function checkAndIncrementAIUsage(): Promise<RateLimitResult> {
-  const supabase = await createServerSupabaseClient()
-
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (!user) {
-    return { allowed: false, remaining: 0, resetAt: new Date(), authenticated: false }
-  }
-
+export async function checkAndIncrementAIUsage(supabase: SupabaseClient, user: User): Promise<RateLimitResult> {
   const today = new Date().toISOString().split('T')[0]
 
   // Calculate reset time (midnight UTC)
@@ -50,7 +41,6 @@ export async function checkAndIncrementAIUsage(): Promise<RateLimitResult> {
       remaining: 999,
       resetAt,
       userId: user.id,
-      authenticated: true
     }
   }
 
@@ -68,7 +58,6 @@ export async function checkAndIncrementAIUsage(): Promise<RateLimitResult> {
       remaining: 0,
       resetAt,
       userId: user.id,
-      authenticated: true,
       unavailable: true,
     }
   }
@@ -83,18 +72,10 @@ export async function checkAndIncrementAIUsage(): Promise<RateLimitResult> {
     remaining,
     resetAt,
     userId: user.id,
-    authenticated: true
   }
 }
 
-export async function getRemainingAIGenerations(): Promise<RateLimitResult> {
-  const supabase = await createServerSupabaseClient()
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (!user) {
-    return { allowed: false, remaining: 0, resetAt: new Date(), authenticated: false }
-  }
-
+export async function getRemainingAIGenerations(supabase: SupabaseClient, user: User): Promise<RateLimitResult> {
   const today = new Date().toISOString().split('T')[0]
   const resetAt = new Date(today)
   resetAt.setUTCDate(resetAt.getUTCDate() + 1)
@@ -112,7 +93,6 @@ export async function getRemainingAIGenerations(): Promise<RateLimitResult> {
       remaining: 999,
       resetAt,
       userId: user.id,
-      authenticated: true,
     }
   }
 
@@ -128,7 +108,6 @@ export async function getRemainingAIGenerations(): Promise<RateLimitResult> {
       remaining: 0,
       resetAt,
       userId: user.id,
-      authenticated: true,
       unavailable: true,
     }
   }
@@ -141,12 +120,10 @@ export async function getRemainingAIGenerations(): Promise<RateLimitResult> {
     remaining,
     resetAt,
     userId: user.id,
-    authenticated: true,
   }
 }
 
-export async function refundAIGeneration(): Promise<boolean> {
-  const supabase = await createServerSupabaseClient()
+export async function refundAIGeneration(supabase: SupabaseClient): Promise<boolean> {
   const { data, error } = await supabase.rpc('refund_ai_usage')
   if (error) {
     console.error('Failed to refund AI usage:', error.message || error.code)

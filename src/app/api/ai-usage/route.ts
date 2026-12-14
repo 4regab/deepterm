@@ -1,15 +1,12 @@
 import { NextResponse } from 'next/server'
 import { getRemainingAIGenerations } from '@/services/rateLimit'
-import { forbiddenUnlessSameOrigin } from '@/lib/auth/assertSameOrigin'
+import { authenticateRequest } from '@/lib/auth/requestAuth'
 
 export async function GET(request: Request) {
-  const csrf = forbiddenUnlessSameOrigin(request)
-  if (csrf) return csrf
+  const auth = await authenticateRequest(request, { unauthorizedError: 'Unauthorized' })
+  if (auth instanceof NextResponse) return auth
 
-  const usage = await getRemainingAIGenerations()
-  if (!usage.authenticated) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+  const usage = await getRemainingAIGenerations(auth.supabase, auth.user)
   if (usage.unavailable) {
     return NextResponse.json({ error: 'Usage service unavailable' }, { status: 503 })
   }

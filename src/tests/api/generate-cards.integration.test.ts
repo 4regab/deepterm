@@ -44,6 +44,13 @@ mock.module('@/services/rateLimit', () => ({
   refundAIGeneration: mock(() => Promise.resolve(true)),
 }))
 
+// The route authenticates through the cookie client; give it a signed-in user.
+mock.module('@/config/supabase/server', () => ({
+  createServerSupabaseClient: mock(() => Promise.resolve({
+    auth: { getUser: () => Promise.resolve({ data: { user: { id: 'test-user-id' } }, error: null }) },
+  })),
+}))
+
 mock.module('@/services/geminiClient', () => ({
   generateContentWithRotation: mockGenerateContentWithRotation,
   uploadFileWithRotation: mockUploadFileWithRotation,
