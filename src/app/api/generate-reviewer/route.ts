@@ -18,7 +18,7 @@ import {
   isAbortError,
   throwIfAborted,
 } from "@/utils/abort";
-import { authenticateRequest } from "@/lib/auth/requestAuth";
+import { authenticateRequest, hasBearerScheme } from "@/lib/auth/requestAuth";
 
 export const maxDuration = 90;
 
@@ -104,9 +104,14 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Invalid form data" }, { status: 400 });
   }
 
-  const captcha = await verifyTurnstileToken(formData.get("cf-turnstile-response"), request);
-  if (!captcha.ok) {
-    return NextResponse.json({ error: captcha.error }, { status: captcha.status });
+  // Browser (cookie) requests must pass Turnstile. A Bearer request (native app)
+  // comes from a signed-in Supabase user, is rate-limited per user below, and
+  // cannot be sent cross-site by a browser, so it skips the captcha.
+  if (!hasBearerScheme(request)) {
+    const captcha = await verifyTurnstileToken(formData.get("cf-turnstile-response"), request);
+    if (!captcha.ok) {
+      return NextResponse.json({ error: captcha.error }, { status: captcha.status });
+    }
   }
 
   let billed = false;

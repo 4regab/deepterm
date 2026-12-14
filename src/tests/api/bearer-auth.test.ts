@@ -51,6 +51,7 @@ const originalFetch = globalThis.fetch
 const originalEnv = {
   url: process.env.NEXT_PUBLIC_SUPABASE_URL,
   key: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+  turnstile: process.env.TURNSTILE_SECRET,
 }
 
 function json(body: unknown, status = 200) {
@@ -105,6 +106,8 @@ const bearer = (token = GOOD_TOKEN) => ({ Authorization: `Bearer ${token}`, Orig
 beforeEach(() => {
   process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://test.supabase.co'
   process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test'
+  // Captcha is enforced whenever a secret is set, so set one for every test here.
+  process.env.TURNSTILE_SECRET = 'turnstile-test-secret'
   supabaseCalls = []
   profileRows = []
   globalThis.fetch = mock(fakeSupabaseFetch) as unknown as typeof fetch
@@ -118,6 +121,8 @@ afterEach(() => {
   else process.env.NEXT_PUBLIC_SUPABASE_URL = originalEnv.url
   if (originalEnv.key === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
   else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = originalEnv.key
+  if (originalEnv.turnstile === undefined) delete process.env.TURNSTILE_SECRET
+  else process.env.TURNSTILE_SECRET = originalEnv.turnstile
 })
 
 describe('bearer auth on AI routes', () => {
@@ -191,6 +196,56 @@ describe('bearer auth on AI routes', () => {
       expect(response.status).toBe(401)
       expect(await response.json()).toEqual({ error: 'Not authenticated' })
       expect(supabaseCalls).toHaveLength(0)
+    })
+  })
+
+  describe('captcha (Turnstile secret is set)', () => {
+    const cookie = { Origin: 'https://deepterm.app' }
+    const siteverifyCalls = () => supabaseCalls.filter((call) => call.path.includes('siteverify'))
+
+    it('cards: bearer without a captcha field passes the captcha step', async () => {
+      const response = await generateCards(request('/api/generate-cards', bearer()))
+
+      expect(response.status).toBe(200)
+      expect(generateContentWithRotation).toHaveBeenCalledTimes(1)
+    })
+
+    it('reviewer: bearer without a captcha field passes the captcha step', async () => {
+      generateContentWithRotation.mockResolvedValueOnce({
+        text: JSON.stringify({
+          title: 'T',
+          extractionMode: 'full',
+          categories: [{ name: 'C', color: '#E0F2FE', terms: [{ term: 'A', definition: 'Plain def' }] }],
+        }),
+      })
+
+      const response = await generateReviewer(request('/api/generate-reviewer', bearer()))
+
+      expect(response.status).toBe(200)
+    })
+
+    it('bearer still counts against the per-user daily limit', async () => {
+      await generateCards(request('/api/generate-cards', bearer()))
+
+      expect(supabaseCalls.some((call) => call.path.endsWith('/check_and_increment_ai_usage'))).toBe(true)
+    })
+
+    it('cards: cookie without a captcha field still gets 403 "Captcha verification required"', async () => {
+      const response = await generateCards(request('/api/generate-cards', cookie))
+
+      expect(response.status).toBe(403)
+      expect(await response.json()).toEqual({ error: 'Captcha verification required' })
+      expect(generateContentWithRotation).not.toHaveBeenCalled()
+      expect(supabaseCalls.some((call) => call.path.endsWith('/check_and_increment_ai_usage'))).toBe(false)
+      expect(siteverifyCalls()).toHaveLength(0)
+    })
+
+    it('reviewer: cookie without a captcha field still gets 403 "Captcha verification required"', async () => {
+      const response = await generateReviewer(request('/api/generate-reviewer', cookie))
+
+      expect(response.status).toBe(403)
+      expect(await response.json()).toEqual({ error: 'Captcha verification required' })
+      expect(generateContentWithRotation).not.toHaveBeenCalled()
     })
   })
 
