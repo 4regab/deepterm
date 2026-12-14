@@ -27,14 +27,8 @@ const mockGenerateContentWithRotation = mock(() => Promise.resolve({
   text: mockGeminiResponse.text
 }))
 
-const mockUploadFileWithRotation = mock(() => Promise.resolve({ 
-  uploadedFile: { name: 'test-file' },
-  ai: {
-    files: {
-      get: mock(() => Promise.resolve({ state: 'ACTIVE', uri: 'mock-uri' }))
-    }
-  }
-}))
+// Kept only to prove the route no longer touches the Files API for PDFs and images.
+const mockUploadFileWithRotation = mock(() => Promise.reject(new Error('Files API must not be used')))
 
 const mockGetApiKeyCount = mock(() => 1)
 
@@ -255,6 +249,28 @@ describe('POST /api/generate-cards', () => {
   })
 
   describe('Successful Card Generation', () => {
+    it.each([
+      ['application/pdf', 'notes.pdf'],
+      ['image/png', 'page.png'],
+    ])('sends a %s file inline to Gemini and does not use the Files API', async (mimeType, name) => {
+      const bytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52, 0, 255, 128, 10])
+      const request = createFormDataRequest({ file: new File([bytes], name, { type: mimeType }) })
+
+      const response = await POST(request)
+
+      expect(response.status).toBe(200)
+      expect(mockUploadFileWithRotation).not.toHaveBeenCalled()
+      expect(mockGenerateContentWithRotation).toHaveBeenCalledTimes(1)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const callArgs = (mockGenerateContentWithRotation.mock.calls as any[])[0]?.[0] as {
+        contents: Array<{ parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string }; fileData?: unknown }> }>
+      }
+      const parts = callArgs.contents[0].parts
+      expect(parts[0].inlineData).toEqual({ mimeType, data: Buffer.from(bytes).toString('base64') })
+      expect(parts[0].fileData).toBeUndefined()
+      expect(parts[1].text).toContain('Extract EVERY SINGLE term')
+    })
+
     it('should return generated cards from text content', async () => {
       const request = createFormDataRequest({ textContent: 'Photosynthesis is the process by which plants convert sunlight into energy.' })
       const response = await POST(request)
