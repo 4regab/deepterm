@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
 import { NextRequest } from 'next/server'
+import { GeminiBusyError } from '@/services/geminiFallback'
 
 const mockCheckAndIncrementAIUsage = mock(() => Promise.resolve({
   allowed: true,
@@ -21,12 +22,13 @@ const reviewerJson = JSON.stringify({
   categories: [{ name: 'Bio', color: '#E0F2FE', terms: [{ term: 'Cell', definition: 'Basic unit of life' }] }],
 })
 const mockGenerateContentWithRotation = mock(() => Promise.resolve({ text: reviewerJson }))
+const mockRefundAIGeneration = mock(() => Promise.resolve(true))
 // Kept only to prove the route no longer touches the Files API.
 const mockUploadFileWithRotation = mock(() => Promise.reject(new Error('Files API must not be used')))
 
 mock.module('@/services/rateLimit', () => ({
   checkAndIncrementAIUsage: mockCheckAndIncrementAIUsage,
-  refundAIGeneration: mock(() => Promise.resolve(true)),
+  refundAIGeneration: mockRefundAIGeneration,
 }))
 
 mock.module('@/config/supabase/server', () => ({
@@ -69,6 +71,7 @@ describe('POST /api/generate-reviewer (file input)', () => {
     mockCheckAndIncrementAIUsage.mockClear()
     mockGenerateContentWithRotation.mockClear()
     mockUploadFileWithRotation.mockClear()
+    mockRefundAIGeneration.mockClear()
   })
 
   afterEach(() => {
@@ -96,6 +99,24 @@ describe('POST /api/generate-reviewer (file input)', () => {
 
     const body = await response.json()
     expect(body.categories).toHaveLength(1)
+  })
+
+  it('asks Gemini for the fallback model list, not a single model', async () => {
+    await POST(createFormDataRequest({ textContent: 'Cells are the basic unit of life.' }))
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const callArgs = (mockGenerateContentWithRotation.mock.calls as any[])[0]?.[0] as { model: string[] }
+    expect(callArgs.model).toEqual(['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
+  })
+
+  it('returns 503 with the busy message and refunds when every Gemini model is overloaded', async () => {
+    mockGenerateContentWithRotation.mockRejectedValueOnce(new GeminiBusyError())
+
+    const response = await POST(createFormDataRequest({ textContent: 'Cells are the basic unit of life.' }))
+
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({ error: 'The AI service is busy right now. Please try again in a minute.' })
+    expect(mockRefundAIGeneration).toHaveBeenCalledTimes(1)
   })
 
   it('still sends text content as plain text', async () => {

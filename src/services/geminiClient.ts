@@ -1,11 +1,11 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import type { Schema } from "@google/genai";
-import { rotationOrder } from "@/utils/geminiRotation";
-import { raceAbort, throwIfAborted } from "@/utils/abort";
+import { runWithFallback } from "@/services/geminiFallback";
 
 // Re-export Type for use in API routes
 export { Type };
 export type { Schema };
+export { isRotatableKeyError } from "@/services/geminiFallback";
 
 /** Loads GEMINI_API_KEY plus GEMINI_API_KEY_1…5, skipping duplicates. */
 export function loadApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -24,7 +24,6 @@ export function loadApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
 }
 
 const API_KEYS = loadApiKeys();
-const RETRY_DELAY_MS = 2000; // Delay before retrying from first key
 
 if (API_KEYS.length === 0) {
   console.error("[GeminiClient] No API keys found. Set GEMINI_API_KEY_1 through GEMINI_API_KEY_5");
@@ -32,36 +31,9 @@ if (API_KEYS.length === 0) {
 
 console.log(`[GeminiClient] Loaded ${API_KEYS.length} API key(s)`);
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
-function isRateLimitError(error: unknown): boolean {
-  const message = errorMessage(error).toLowerCase();
-  return (
-    message.includes("429") ||
-    message.includes("quota") ||
-    message.includes("rate limit") ||
-    message.includes("resource exhausted") ||
-    message.includes("resource_exhausted") ||
-    message.includes("too many requests")
-  );
-}
-
-/** Continue the key ring for quota and dead keys; fail fast on prompt/model errors. */
-export function isRotatableKeyError(error: unknown): boolean {
-  if (isRateLimitError(error)) return true;
-  const message = errorMessage(error).toLowerCase();
-  return (
-    message.includes("api key not valid") ||
-    message.includes("api_key_invalid") ||
-    message.includes("invalid api key")
-  );
-}
-
 export interface GeminiRequestOptions {
-  model: string;
+  /** One model, or several tried in order when a model is overloaded or too slow. */
+  model: string | readonly string[];
   contents: Array<{
     role: string;
     parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
@@ -79,59 +51,30 @@ export interface GeminiRequestOptions {
 
 export async function generateContentWithRotation(
   options: GeminiRequestOptions
-): Promise<{ text: string; keyIndex: number }> {
+): Promise<{ text: string; keyIndex: number; model: string }> {
   if (API_KEYS.length === 0) {
     throw new Error("No Gemini API keys configured");
   }
 
-  let lastError: Error | null = null;
-  const { preferredKeyIndex, signal, ...generateOptions } = options;
-  const keyOrder = rotationOrder(API_KEYS.length, preferredKeyIndex ?? 0);
+  const { preferredKeyIndex, signal, model, ...request } = options;
+  const models = typeof model === "string" ? [model] : model;
 
-  // First pass: try all keys, starting at the preferred index.
-  for (const i of keyOrder) {
-    try {
-      throwIfAborted(signal);
-      console.log(`[GeminiClient] Attempting request with key ${i + 1}/${API_KEYS.length}`);
-      const ai = new GoogleGenAI({ apiKey: API_KEYS[i] });
-      const response = await raceAbort(ai.models.generateContent(generateOptions), signal);
-      console.log(`[GeminiClient] Success with key ${i + 1}`);
-      return { text: response.text || "", keyIndex: i };
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      console.log(`[GeminiClient] Key ${i + 1} failed: ${lastError.message}`);
-
-      if (!isRotatableKeyError(error)) {
-        throw lastError;
-      }
-    }
-  }
-
-  // All keys exhausted, wait and retry from the preferred key
-  console.log(`[GeminiClient] All keys exhausted. Waiting ${RETRY_DELAY_MS}ms before retry...`);
-  await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
-
-  // Second pass: retry all keys once more
-  for (const i of keyOrder) {
-    try {
-      throwIfAborted(signal);
-      console.log(`[GeminiClient] Retry attempt with key ${i + 1}/${API_KEYS.length}`);
-      const ai = new GoogleGenAI({ apiKey: API_KEYS[i] });
-      const response = await raceAbort(ai.models.generateContent(generateOptions), signal);
-      console.log(`[GeminiClient] Retry success with key ${i + 1}`);
-      return { text: response.text || "", keyIndex: i };
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      console.log(`[GeminiClient] Retry key ${i + 1} failed: ${lastError.message}`);
-
-      if (!isRotatableKeyError(error)) {
-        throw lastError;
-      }
-    }
-  }
-
-  // All retries failed
-  throw new Error("All API keys exhausted after retry. Please try again later.");
+  // Per-attempt timeouts and backoff are set in runWithFallback.
+  return runWithFallback({
+    keyCount: API_KEYS.length,
+    preferredKeyIndex,
+    models,
+    signal,
+    attempt: async ({ model: attemptModel, keyIndex, signal: attemptSignal }) => {
+      const ai = new GoogleGenAI({ apiKey: API_KEYS[keyIndex] });
+      const response = await ai.models.generateContent({
+        ...request,
+        model: attemptModel,
+        config: { ...request.config, abortSignal: attemptSignal },
+      });
+      return { text: response.text || "" };
+    },
+  });
 }
 
 export function getApiKeyCount(): number {

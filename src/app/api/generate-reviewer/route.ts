@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkAndIncrementAIUsage, refundAIGeneration } from "@/services/rateLimit";
 import { generateContentWithRotation, getApiKeyCount, Type } from "@/services/geminiClient";
+import { GEMINI_BUSY_MESSAGE, GEMINI_EXTRACTION_MODELS, GeminiBusyError } from "@/services/geminiFallback";
 import { verifyTurnstileToken } from "@/services/turnstile";
 import {
   MAX_GENERATE_TEXT_LENGTH,
@@ -244,7 +245,7 @@ COLOR OPTIONS for categories: #E0F2FE, #DCFCE7, #FEF3C7, #FCE7F3, #E0E7FF, #F3E8
 
     const modelStartedAt = Date.now();
     const { text: responseText } = await generateContentWithRotation({
-      model: "gemini-2.5-flash-lite",
+      model: GEMINI_EXTRACTION_MODELS,
       contents,
       signal,
       config: {
@@ -292,6 +293,9 @@ COLOR OPTIONS for categories: #E0F2FE, #DCFCE7, #FEF3C7, #FCE7F3, #E0E7FF, #F3E8
     }
     if (isAbortError(error)) {
       return NextResponse.json({ error: "Generation timed out or was cancelled." }, { status: 499 });
+    }
+    if (error instanceof GeminiBusyError) {
+      return NextResponse.json({ error: GEMINI_BUSY_MESSAGE }, { status: 503 });
     }
     const errorMessage = error instanceof Error ? error.message : String(error);
     console.error("Generate reviewer error:", errorMessage);
