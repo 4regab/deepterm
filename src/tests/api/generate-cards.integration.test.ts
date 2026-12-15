@@ -12,6 +12,7 @@
 import { describe, it, expect, beforeEach, mock, afterEach } from 'bun:test'
 import { NextRequest } from 'next/server'
 import { mockGeminiResponse, resetAllMocks } from '../setup'
+import { GeminiBusyError } from '@/services/geminiFallback'
 
 // Mock the dependencies before importing the route
 const mockCheckAndIncrementAIUsage = mock(() => Promise.resolve({ 
@@ -31,11 +32,12 @@ const mockGenerateContentWithRotation = mock(() => Promise.resolve({
 const mockUploadFileWithRotation = mock(() => Promise.reject(new Error('Files API must not be used')))
 
 const mockGetApiKeyCount = mock(() => 1)
+const mockRefundAIGeneration = mock(() => Promise.resolve(true))
 
 // Mock modules before importing the route
 mock.module('@/services/rateLimit', () => ({
   checkAndIncrementAIUsage: mockCheckAndIncrementAIUsage,
-  refundAIGeneration: mock(() => Promise.resolve(true)),
+  refundAIGeneration: mockRefundAIGeneration,
 }))
 
 // The route authenticates through the cookie client; give it a signed-in user.
@@ -94,6 +96,7 @@ describe('POST /api/generate-cards', () => {
     mockGenerateContentWithRotation.mockClear()
     mockUploadFileWithRotation.mockClear()
     mockGetApiKeyCount.mockClear()
+    mockRefundAIGeneration.mockClear()
     
     // Reset to default successful responses
     mockGetApiKeyCount.mockReturnValue(1)
@@ -296,9 +299,9 @@ describe('POST /api/generate-cards', () => {
       const calls = (mockGenerateContentWithRotation.mock.calls as any[])
       expect(calls.length).toBeGreaterThan(0)
       
-      const callArgs = calls[0]?.[0] as { model: string; contents: Array<{ parts: Array<{ text?: string }> }> } | undefined
+      const callArgs = calls[0]?.[0] as { model: string[]; contents: Array<{ parts: Array<{ text?: string }> }> } | undefined
       expect(callArgs).toBeDefined()
-      expect(callArgs?.model).toBe('gemini-2.5-flash-lite')
+      expect(callArgs?.model).toEqual(['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
       expect(callArgs?.contents[0]?.parts[0]?.text).toContain(testContent)
     })
   })
@@ -403,6 +406,16 @@ describe('POST /api/generate-cards', () => {
   })
 
   describe('Error Handling', () => {
+    it('returns 503 with the busy message and refunds when every Gemini model is overloaded', async () => {
+      mockGenerateContentWithRotation.mockRejectedValueOnce(new GeminiBusyError())
+
+      const response = await POST(createFormDataRequest({ textContent: 'Test content' }))
+
+      expect(response.status).toBe(503)
+      expect(await response.json()).toEqual({ error: 'The AI service is busy right now. Please try again in a minute.' })
+      expect(mockRefundAIGeneration).toHaveBeenCalledTimes(1)
+    })
+
     it('should return 500 with sanitized error message on unexpected errors', async () => {
       mockGenerateContentWithRotation.mockRejectedValueOnce(new Error('Internal AI service error'))
 
